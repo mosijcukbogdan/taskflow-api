@@ -1,30 +1,5 @@
 
-const DEMO_TASKS = [
-  {
-    id: 1,
-    title: 'Підготувати макет інтерфейсу',
-    description: 'Перевірити компоненти Framework7',
-    status: 'done',
-    priority: 'medium'
-  },
-  {
-    id: 2,
-    title: 'Реалізувати Kanban-дошку',
-    description: 'Налаштувати колонки за статусами',
-    status: 'progress',
-    priority: 'high'
-  },
-  {
-    id: 3,
-    title: 'Перевірити роботу офлайн',
-    description: 'Протестувати дані в IndexedDB',
-    status: 'todo',
-    priority: 'low'
-  }
-]
-
-const STATUSES = ['todo', 'progress', 'done']
-const PRIORITIES = ['low', 'medium', 'high']
+import { handleApi } from './d1-api.js'
 
 const ALLOWED_ORIGINS = new Set([
   'http://localhost:5173',
@@ -37,416 +12,252 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:5176'
 ])
 
-function corsHeaders(origin) {
-  const headers = {
-    Vary: 'Origin',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Max-Age': '600'
-  }
+const STATUSES = ['todo', 'in_progress', 'done']
+const PRIORITIES = ['low', 'medium', 'high']
+
+function createHeaders(origin) {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'Access-Control-Allow-Methods':
+      'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type'
+  })
 
   if (origin && ALLOWED_ORIGINS.has(origin)) {
-    headers['Access-Control-Allow-Origin'] = origin
+    headers.set('Access-Control-Allow-Origin', origin)
   }
 
   return headers
 }
 
-function jsonResponse(data, status, cors, extraHeaders = {}) {
+function jsonResponse(data, status, headers) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      ...cors,
-      ...extraHeaders
-    }
+    headers
   })
 }
 
-function methodNotAllowed(cors, allowed) {
-  return jsonResponse(
-    {
-      error: 'Method Not Allowed',
-      message: 'HTTP-метод не підтримується.'
-    },
-    405,
-    cors,
-    { Allow: allowed }
-  )
-}
-
-function validateTask(payload) {
-  const errors = {}
-
-  const title =
-    typeof payload.title === 'string'
-      ? payload.title.trim()
-      : ''
-
-  const description =
-    typeof payload.description === 'string'
-      ? payload.description.trim()
-      : ''
-
-  const status = payload.status ?? 'todo'
-  const priority = payload.priority ?? 'medium'
-
-  if (title.length === 0 || title.length > 120) {
-    errors.title =
-      'Назва повинна містити від 1 до 120 символів.'
+async function handleStats(request, env, headers) {
+  if (request.method !== 'GET') {
+    return jsonResponse(
+      { error: 'Method not allowed' },
+      405,
+      headers
+    )
   }
 
-  if (description.length > 500) {
-    errors.description =
-      'Опис не може перевищувати 500 символів.'
-  }
+  const result = await env.DB.prepare(
+    'SELECT status, COUNT(*) AS count FROM tasks GROUP BY status'
+  ).all()
 
-  if (!STATUSES.includes(status)) {
-    errors.status = 'Недопустимий статус завдання.'
-  }
+  const totalResult = await env.DB.prepare(
+    'SELECT COUNT(*) AS total FROM tasks'
+  ).first()
 
-  if (!PRIORITIES.includes(priority)) {
-    errors.priority = 'Недопустимий пріоритет завдання.'
-  }
-
-  return {
-    errors,
-    normalized: {
-      title,
-      description,
-      status,
-      priority
-    }
-  }
-}
-
-function parsePaginationParameter(value, name, min) {
-  if (value === null) {
-    return { value: null }
-  }
-
-  if (!/^\d+$/.test(value)) {
-    return {
-      error: `${name} має бути цілим невід'ємним числом.`
-    }
-  }
-
-  const number = Number(value)
-
-  if (!Number.isSafeInteger(number) || number < min) {
-    return {
-      error: `${name} має бути цілим числом не менше ${min}.`
-    }
-  }
-
-  if (name === 'limit' && number > 100) {
-    return {
-      error: 'limit не може перевищувати 100.'
-    }
-  }
-
-  return { value: number }
-}
-
-// Нове: статистика демонстраційних завдань
-function getDemoStats() {
   const statuses = {
     todo: 0,
-    progress: 0,
+    in_progress: 0,
     done: 0
   }
 
-  for (const task of DEMO_TASKS) {
-    if (Object.hasOwn(statuses, task.status)) {
-      statuses[task.status] += 1
+  for (const row of result.results) {
+    statuses[row.status] = row.count
+  }
+
+  return jsonResponse(
+    {
+      total: totalResult.total,
+      statuses
+    },
+    200,
+    headers
+  )
+}
+
+async function handleValidation(request, env, headers) {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { error: 'Method not allowed' },
+      405,
+      headers
+    )
+  }
+
+  if (
+    !request.headers
+      .get('Content-Type')
+      ?.includes('application/json')
+  ) {
+    return jsonResponse(
+      { error: 'Expected application/json' },
+      415,
+      headers
+    )
+  }
+
+  let body
+
+  try {
+    body = await request.json()
+  } catch {
+    return jsonResponse(
+      { error: 'Bad Request', message: 'Некоректний JSON.' },
+      400,
+      headers
+    )
+  }
+
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body)
+  ) {
+    return jsonResponse(
+      { error: 'Expected JSON object' },
+      400,
+      headers
+    )
+  }
+
+  const errors = {}
+
+  const title =
+    typeof body.title === 'string'
+      ? body.title.trim()
+      : ''
+
+  const description =
+    typeof body.description === 'string'
+      ? body.description.trim()
+      : ''
+
+  const status =
+    body.status === 'progress'
+      ? 'in_progress'
+      : body.status ?? 'todo'
+
+  const priority = body.priority ?? 'medium'
+  const projectId = body.projectId ?? null
+
+  if (title.length < 1 || title.length > 150) {
+    errors.title = 'Назва повинна містити від 1 до 150 символів.'
+  }
+
+  if (
+    typeof body.description !== 'undefined' &&
+    typeof body.description !== 'string'
+  ) {
+    errors.description = 'Опис повинен бути текстом.'
+  } else if (description.length > 2000) {
+    errors.description = 'Опис занадто довгий.'
+  }
+
+  if (!STATUSES.includes(status)) {
+    errors.status = 'Недопустимий статус.'
+  }
+
+  if (!PRIORITIES.includes(priority)) {
+    errors.priority = 'Недопустимий пріоритет.'
+  }
+
+  if (
+    projectId !== null &&
+    (typeof projectId !== 'string' || !projectId.trim())
+  ) {
+    errors.projectId = 'Некоректний ідентифікатор проєкту.'
+  } else if (projectId !== null) {
+    const project = await env.DB.prepare(
+      'SELECT id FROM projects WHERE id = ?'
+    ).bind(projectId).first()
+
+    if (!project) {
+      errors.projectId = 'Проєкт не знайдено.'
     }
   }
 
-  return {
-    total: DEMO_TASKS.length,
-    statuses
+  if (Object.keys(errors).length > 0) {
+    return jsonResponse(
+      {
+        error: 'Validation Error',
+        fields: errors
+      },
+      422,
+      headers
+    )
   }
+
+  return jsonResponse(
+    {
+      valid: true,
+      normalized: {
+        title,
+        description,
+        status,
+        priority,
+        projectId
+      },
+      message: 'Дані перевірено без збереження.'
+    },
+    200,
+    headers
+  )
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url)
+    const path = url.pathname.replace(/\/+$/, '') || '/'
 
-    const path =
-      url.pathname.replace(/\/+$/, '') || '/'
+    // Основні CRUD-маршрути обробляє d1-api.js
+    if (
+      path !== '/api/stats' &&
+      path !== '/api/tasks/validate'
+    ) {
+      return handleApi(request, env)
+    }
 
-    const method = request.method.toUpperCase()
     const origin = request.headers.get('Origin')
-    const cors = corsHeaders(origin)
+    const headers = createHeaders(origin)
 
-    // CORS preflight
-    if (method === 'OPTIONS') {
-      if (origin && !ALLOWED_ORIGINS.has(origin)) {
-        return new Response(null, {
-          status: 403,
-          headers: cors
-        })
-      }
+    if (origin && !ALLOWED_ORIGINS.has(origin)) {
+      return jsonResponse(
+        { error: 'Origin not allowed' },
+        403,
+        headers
+      )
+    }
 
+    if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
-        headers: cors
+        headers
       })
     }
 
-    // GET /api/health
-    if (path === '/api/health') {
-      if (method !== 'GET') {
-        return methodNotAllowed(cors, 'GET, OPTIONS')
+    if (!env.DB) {
+      return jsonResponse(
+        { error: 'D1 binding DB is missing' },
+        500,
+        headers
+      )
+    }
+
+    try {
+      if (path === '/api/stats') {
+        return await handleStats(request, env, headers)
       }
+
+      return await handleValidation(request, env, headers)
+    } catch (error) {
+      console.error(error)
 
       return jsonResponse(
-        {
-          status: 'ok',
-          service: 'taskflow-api'
-        },
-        200,
-        cors
+        { error: 'Internal server error' },
+        500,
+        headers
       )
     }
-
-    // Нове: GET /api/stats
-    if (path === '/api/stats') {
-      if (method !== 'GET') {
-        return methodNotAllowed(cors, 'GET, OPTIONS')
-      }
-
-      return jsonResponse(
-        getDemoStats(),
-        200,
-        cors
-      )
-    }
-
-    // GET /api/tasks
-    if (path === '/api/tasks') {
-      if (method !== 'GET') {
-        return methodNotAllowed(cors, 'GET, OPTIONS')
-      }
-
-      const status = url.searchParams.get('status')
-      const priority = url.searchParams.get('priority')
-
-      const search = (
-        url.searchParams.get('q') ?? ''
-      ).trim().toLowerCase()
-
-      if (status && !STATUSES.includes(status)) {
-        return jsonResponse(
-          {
-            error: 'Validation Error',
-            fields: {
-              status: 'Невідомий статус фільтра.'
-            }
-          },
-          422,
-          cors
-        )
-      }
-
-      if (
-        priority !== null &&
-        !PRIORITIES.includes(priority)
-      ) {
-        return jsonResponse(
-          {
-            error: 'Validation Error',
-            fields: {
-              priority: 'Невідомий пріоритет фільтра.'
-            }
-          },
-          422,
-          cors
-        )
-      }
-
-      const limitResult = parsePaginationParameter(
-        url.searchParams.get('limit'),
-        'limit',
-        1
-      )
-
-      const offsetResult = parsePaginationParameter(
-        url.searchParams.get('offset'),
-        'offset',
-        0
-      )
-
-      const paginationErrors = {}
-
-      if (limitResult.error) {
-        paginationErrors.limit = limitResult.error
-      }
-
-      if (offsetResult.error) {
-        paginationErrors.offset = offsetResult.error
-      }
-
-      if (Object.keys(paginationErrors).length > 0) {
-        return jsonResponse(
-          {
-            error: 'Validation Error',
-            fields: paginationErrors
-          },
-          422,
-          cors
-        )
-      }
-
-      const filteredTasks = DEMO_TASKS.filter((task) => {
-        const matchesStatus =
-          !status || task.status === status
-
-        const matchesPriority =
-          priority === null ||
-          task.priority === priority
-
-        const matchesSearch =
-          !search ||
-          `${task.title} ${task.description}`
-            .toLowerCase()
-            .includes(search)
-
-        return (
-          matchesStatus &&
-          matchesPriority &&
-          matchesSearch
-        )
-      })
-
-      const limit = limitResult.value
-      const offset = offsetResult.value ?? 0
-
-      const items = filteredTasks.slice(
-        offset,
-        limit === null ? undefined : offset + limit
-      )
-
-      const response = {
-        data: items,
-        total: filteredTasks.length
-      }
-
-      if (
-        url.searchParams.has('limit') ||
-        url.searchParams.has('offset')
-      ) {
-        response.limit = limit
-        response.offset = offset
-        response.count = items.length
-      }
-
-      return jsonResponse(response, 200, cors)
-    }
-
-    // GET /api/tasks/:id
-    const taskRoute = path.match(
-      /^\/api\/tasks\/(\d+)$/
-    )
-
-    if (taskRoute) {
-      if (method !== 'GET') {
-        return methodNotAllowed(cors, 'GET, OPTIONS')
-      }
-
-      const id = Number(taskRoute[1])
-
-      const task = DEMO_TASKS.find(
-        (item) => item.id === id
-      )
-
-      if (!task) {
-        return jsonResponse(
-          {
-            error: 'Not Found',
-            message: 'Завдання не знайдено.'
-          },
-          404,
-          cors
-        )
-      }
-
-      return jsonResponse(
-        { data: task },
-        200,
-        cors
-      )
-    }
-
-    // POST /api/tasks/validate
-    if (path === '/api/tasks/validate') {
-      if (method !== 'POST') {
-        return methodNotAllowed(cors, 'POST, OPTIONS')
-      }
-
-      let payload
-
-      try {
-        payload = await request.json()
-      } catch {
-        return jsonResponse(
-          {
-            error: 'Bad Request',
-            message: 'Некоректний JSON.'
-          },
-          400,
-          cors
-        )
-      }
-
-      if (
-        !payload ||
-        typeof payload !== 'object' ||
-        Array.isArray(payload)
-      ) {
-        return jsonResponse(
-          {
-            error: 'Bad Request',
-            message: 'Очікується JSON-об’єкт.'
-          },
-          400,
-          cors
-        )
-      }
-
-      const result = validateTask(payload)
-
-      if (Object.keys(result.errors).length > 0) {
-        return jsonResponse(
-          {
-            error: 'Validation Error',
-            fields: result.errors
-          },
-          422,
-          cors
-        )
-      }
-
-      return jsonResponse(
-        {
-          valid: true,
-          normalized: result.normalized,
-          message: 'Дані перевірено без збереження.'
-        },
-        200,
-        cors
-      )
-    }
-
-    // Невідомий маршрут
-    return jsonResponse(
-      {
-        error: 'Not Found',
-        message: 'Маршрут не знайдено.'
-      },
-      404,
-      cors
-    )
   }
 }
